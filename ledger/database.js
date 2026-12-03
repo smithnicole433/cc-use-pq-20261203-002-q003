@@ -29,12 +29,33 @@ CREATE TABLE packets (
   first_seen TEXT NOT NULL,
   body BLOB NOT NULL,
   holds_json TEXT NOT NULL,
+  witness_json TEXT,
   release_order INTEGER,
   PRIMARY KEY (route, seq),
   UNIQUE (route, id),
   UNIQUE (release_order)
 ) STRICT;
 CREATE INDEX packet_by_state ON packets(route, state, seq);
+
+CREATE TABLE witness_reports (
+  idx INTEGER PRIMARY KEY,
+  attestation_digest TEXT NOT NULL UNIQUE,
+  route TEXT NOT NULL,
+  frame_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  frame_digest TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  witness TEXT NOT NULL,
+  witness_key_id TEXT NOT NULL,
+  witness_pin TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  submitted_at TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('accepted','replayed','frozen')),
+  receipt_idx INTEGER,
+  attestation_json TEXT NOT NULL,
+  signature TEXT NOT NULL
+) STRICT;
+CREATE INDEX witness_reports_by_route ON witness_reports(route, frame_id, idx);
 
 CREATE TABLE signed_receipts (
   idx INTEGER PRIMARY KEY,

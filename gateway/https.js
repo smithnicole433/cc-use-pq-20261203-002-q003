@@ -2,6 +2,8 @@ import { createServer } from 'node:https';
 import { MAX_WIRE_BYTES } from '../wire/envelope.js';
 import { demand, parseJson, Refusal, sha } from '../wire/value.js';
 
+const MAX_WITNESS_WIRE_BYTES = MAX_WIRE_BYTES + 8_192;
+
 export function fingerprint(certificate) {
   return sha(certificate.raw);
 }
@@ -14,16 +16,16 @@ function requireCertificate(request) {
   return fingerprint(peer);
 }
 
-async function readBody(request) {
+async function readBody(request, maxBytes = MAX_WIRE_BYTES) {
   const media = request.headers['content-type']?.split(';')[0].trim().toLowerCase();
   demand(media === 'application/json', 'invalid_content_type', '交换报文需要 JSON', 415);
-  demand(!(Number(request.headers['content-length']) > MAX_WIRE_BYTES),
+  demand(!(Number(request.headers['content-length']) > maxBytes),
     'frame_too_large', '交换报文超过接收上限', 413);
   const chunks = [];
   let size = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    demand(size <= MAX_WIRE_BYTES, 'frame_too_large', '交换报文超过接收上限', 413);
+    demand(size <= maxBytes, 'frame_too_large', '交换报文超过接收上限', 413);
     chunks.push(chunk);
   }
   return parseJson(Buffer.concat(chunks, size));
@@ -63,6 +65,11 @@ export function createTransport(api, credentials, log = () => {}) {
       api.checkPeer(pin);
       if (request.method === 'POST' && request.url === '/v1/frames') {
         const outcome = api.receive(pin, await readBody(request));
+        send(response, receiptStatus(outcome), { data: outcome });
+        return;
+      }
+      if (request.method === 'POST' && /^\/v1\/witness(?:-reports|-report|s)?$/.test(request.url)) {
+        const outcome = api.receiveWitness(pin, await readBody(request, MAX_WITNESS_WIRE_BYTES));
         send(response, receiptStatus(outcome), { data: outcome });
         return;
       }

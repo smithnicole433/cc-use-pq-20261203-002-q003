@@ -1,11 +1,12 @@
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { connect } from '../ledger/database.js';
-import { listHolding, releasedMaterials, verifyLedger, watermarkAudit } from '../ledger/inspection.js';
+import { listHolding, listWitnessLog, releasedMaterials, verifyLedger, watermarkAudit } from '../ledger/inspection.js';
 import { createSeal, verifyReceipt } from '../ledger/receipt.js';
 import { buildTrust } from '../trust/registry.js';
 import { demand, parseJson, safeNum, shape, text } from '../wire/value.js';
 import { readReceipt, receive, reviewHeld } from './ingress.js';
+import { receiveWitnessReport } from './witness.js';
 
 function readLocal(path, max) {
   const info = statSync(path);
@@ -59,6 +60,12 @@ export function openGateway(settings, now = () => new Date().toISOString()) {
     receive(pin, raw) {
       return receive(db, trust, seal(), pin, raw, now());
     },
+    receiveWitness(pin, raw) {
+      return receiveWitnessReport(db, trust, seal(), pin, raw, now());
+    },
+    witnessReport(pin, raw) {
+      return this.receiveWitness(pin, raw);
+    },
     receipt(pin, streamId, id) {
       return readReceipt(db, trust, pin, streamId, id);
     },
@@ -67,6 +74,9 @@ export function openGateway(settings, now = () => new Date().toISOString()) {
     },
     holdings(from, streamId, filters = {}) {
       return listHolding(db, trust, from, streamId, filters);
+    },
+    witnessLog(from, streamId) {
+      return listWitnessLog(db, trust, from, streamId);
     },
     export(from, streamId, filters = {}) {
       return releasedMaterials(db, trust, from, streamId, filters);

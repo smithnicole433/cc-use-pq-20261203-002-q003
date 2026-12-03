@@ -11,6 +11,7 @@ const instructions = {
     'holdings 配置文件 来源站 传输流 [起始序号] [页大小]',
     'review 配置文件 来源站 传输流 处置文件',
     'export 配置文件 来源站 传输流 [起始回执号] [页大小]',
+    'witness-log 配置文件 来源站 传输流',
     'audit 配置文件 [起始回执号] [页大小]',
     'audit-stream 配置文件 来源站 传输流 [起始序号] [页大小]'
   ]
@@ -54,6 +55,9 @@ function runAction(api, action, args) {
       return api.holdings(source, route, filters(rest));
     case 'export':
       return api.export(source, route, filters(rest));
+    case 'witness-log':
+      demand(rest.length === 0, 'arguments', '见证日志不需要分页参数');
+      return api.witnessLog(source, route);
     case 'audit-stream':
       return api.auditStream(source, route, filters(rest));
     case 'review':

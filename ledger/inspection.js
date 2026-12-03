@@ -2,7 +2,7 @@ import { ZERO } from '../wire/envelope.js';
 import { canonical, demand, label, safeNum, sha, shape } from '../wire/value.js';
 import { auditReceiptProjection, dispositionFor, receiptAt, receiptPage, verifyReceipt } from './receipt.js';
 import { authenticateRetained, verifyFreeze } from './provenance.js';
-import { buffered, getAt, getId, pageReleased, stream } from './state.js';
+import { buffered, getAt, getId, listWitnessReports as listWitnessRows, pageReleased, stream } from './state.js';
 
 function filterPage(raw, afterLabel = '游标', defaultLimit = 25) {
   shape(raw, [], ['after', 'limit']);
@@ -34,6 +34,34 @@ export function listHolding(db, trust, from, streamId, filters) {
     const items = data.slice(0, limit).map(present);
     return { stream: stream(db, route), items, next: data.length > limit ? items.at(-1).sequence : null };
   });
+}
+
+function presentWitness(row) {
+  return {
+    index: row.idx,
+    attestationDigest: row.attestation_digest,
+    witness: row.witness,
+    witnessKeyId: row.witness_key_id,
+    witnessPin: row.witness_pin,
+    observedAt: row.observed_at,
+    submittedAt: row.submitted_at,
+    from: row.route.split('/')[0],
+    stream: row.route.split('/').slice(1).join('/'),
+    id: row.frame_id,
+    sequence: row.seq,
+    frameDigest: row.frame_digest,
+    payloadDigest: row.payload_digest,
+    outcome: row.outcome,
+    receiptIndex: row.receipt_idx
+  };
+}
+
+export function listWitnessLog(db, trust, from, streamId) {
+  const route = trust.route(label(from, '来源站'), label(streamId, '传输流')).key;
+  return db.read(() => ({
+    route,
+    items: listWitnessRows(db, route, 200).map(presentWitness)
+  }));
 }
 
 function ownReceipt(receipt, item, receiver) {

@@ -1,10 +1,10 @@
 import { createPublicKey } from 'node:crypto';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { createLink } from '../delivery/link.js';
 import { openSender } from '../delivery/sender.js';
 import { MAX_PAYLOAD_BYTES } from '../wire/envelope.js';
-import { demand, label, parseJson, shape } from '../wire/value.js';
+import { canonical, demand, label, parseJson, shape, sha } from '../wire/value.js';
 
 async function bounded(file, limit) {
   const status = await stat(file);
@@ -16,8 +16,8 @@ async function bounded(file, limit) {
 
 async function main() {
   const [command, config, stream, id, ...extras] = process.argv.slice(2);
-  demand(['stage', 'send', 'receipt'].includes(command) && config && stream && id,
-    'sender_usage', '用法为 node bin/sender.js stage|send|receipt 配置文件 传输流 材料编号 [媒体类型 处置标记 文件]');
+  demand(['stage', 'send', 'receipt', 'frame'].includes(command) && config && stream && id,
+    'sender_usage', '用法为 node bin/sender.js stage|send|receipt|frame 配置文件 传输流 材料编号 [媒体类型 处置标记 文件|输出文件]');
   const settings = parseJson(await bounded(config, 32_768));
   shape(settings, ['identity', 'database', 'signKey', 'receiverSeal', 'tls'],
     ['port', 'serverPin', 'servername']);
@@ -37,6 +37,20 @@ async function main() {
       const [mediaType, handling, input] = extras;
       const bytes = await bounded(input, MAX_PAYLOAD_BYTES);
       console.log(JSON.stringify(sender.stage(stream, { id, mediaType, handling }, bytes), null, 2));
+      return;
+    }
+    if (command === 'frame') {
+      demand(extras.length === 1, 'sender_usage', '导出原签发件需要指定输出文件');
+      const [output] = extras;
+      const bundle = sender.pending(stream, id);
+      const outputPath = resolve(output);
+      await mkdir(dirname(outputPath), { recursive: true, mode: 0o700 });
+      await writeFile(outputPath, `${JSON.stringify(bundle, null, 2)}\n`, { mode: 0o600 });
+      console.log(JSON.stringify({
+        file: outputPath, stream, id,
+        sequence: bundle.claims.seq,
+        digest: sha(canonical(bundle.claims))
+      }, null, 2));
       return;
     }
     demand(extras.length === 0, 'sender_usage', '发件与查回执无额外参数');

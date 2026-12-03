@@ -83,6 +83,68 @@ try {
   assert.equal(Buffer.from(exported.items[1].content, 'base64').toString(), await readFile(b, 'utf8'));
   const audit = await command('gateway', 'audit', receiveConfig);
   assert.deepEqual(audit.issues, []);
+
+  // —— 离线见证补报：协作站 mediation 当面收到 factory 已签发的 identity 原件 ——
+  const mediationMessageKey = await write(dir, 'mediation-message-key.pem', other.privatePem);
+  const identitySendConfig = await write(dir, 'send-identity.json', {
+    identity: { source: 'factory', destination: 'receiving', keyId: 'signing', streams: ['identity'] },
+    database: 'factory-identity.sqlite',
+    signKey: senderKey,
+    receiverSeal: { id: 'receipt-seal', publicKey: receiptPublic },
+    tls: pki.factory.paths,
+    serverPin: pki.server.pin,
+    port: endpoint.port
+  });
+  const witnessBodyFile = await write(dir, 'body-witness.txt', '离线补报原件：临时采集点当面交付的合成材料');
+  const witnessStage = await command('sender', 'stage', identitySendConfig, 'identity', 'witness-first',
+    'text/plain', 'routine', witnessBodyFile);
+  assert.equal(witnessStage.sequence, 1);
+  const witnessFramePath = join(dir, 'witness-first.frame.json');
+  const frameExport = await command('sender', 'frame', identitySendConfig, 'identity', 'witness-first', witnessFramePath);
+  assert.equal(frameExport.digest, witnessStage.digest);
+
+  const witnessConfig = await write(dir, 'witness.json', {
+    witness: 'mediation',
+    keyId: 'signing',
+    witnessKey: 'mediation-message-key.pem',
+    tls: pki.mediation.paths,
+    serverPin: pki.server.pin,
+    port: endpoint.port
+  });
+  // 合成“几小时以前当面观察”的时间：仍在批准的 6 小时补报期限内，且长有效期密钥覆盖观察时点。
+  const observedAt = new Date(Date.now() - 2 * 3600_000).toISOString();
+  const witnessReportPath = join(dir, 'witness-report.json');
+  const attestation = await command('witness', 'attest', witnessConfig, witnessFramePath,
+    witnessReportPath, observedAt);
+  assert.equal(attestation.witness, 'mediation');
+  assert.equal(attestation.frameDigest, witnessStage.digest);
+  assert.equal(attestation.observedAt, observedAt);
+
+  const witnessed = await command('witness', 'submit', witnessConfig, witnessReportPath);
+  assert.equal(witnessed.watermark, 1);
+  assert.equal(witnessed.receipt.statement.kind, 'released');
+  assert.equal(witnessed.receipt.statement.detail.source, 'witness-report');
+  assert.equal(witnessed.witness.witness, 'mediation');
+
+  // 原发送站用既有的签收入口核对正式结果并写入发送簿。
+  const witnessReceipt = await command('sender', 'receipt', identitySendConfig, 'identity', 'witness-first');
+  assert.equal(witnessReceipt.state, 'released');
+  assert.equal(witnessReceipt.receipt.statement.messageDigest, witnessStage.digest);
+
+  // 原发送方刚好恢复网络，普通路径随后送来同一帧：两次提交各有来由，最终只有一份处置。
+  const duplicate = await command('sender', 'send', identitySendConfig, 'identity', 'witness-first');
+  assert.equal(duplicate.state, 'released');
+  assert.equal(duplicate.receipt.digest, witnessReceipt.receipt.digest);
+
+  const identityExport = await command('gateway', 'export', receiveConfig, 'factory', 'identity');
+  assert.deepEqual(identityExport.items.map(item => item.id), ['witness-first']);
+  assert.equal(Buffer.from(identityExport.items[0].content, 'base64').toString(),
+    await readFile(witnessBodyFile, 'utf8'));
+  const witnessLog = await command('gateway', 'witness-log', receiveConfig, 'factory', 'identity');
+  assert.equal(witnessLog.items[0].outcome, 'accepted');
+  const auditAfterWitness = await command('gateway', 'audit', receiveConfig);
+  assert.deepEqual(auditAfterWitness.issues, []);
+
   console.log(JSON.stringify({
     transport: endpoint.protocol,
     outOfOrder: early.state,
@@ -90,7 +152,14 @@ try {
     watermark: allowed.watermark,
     signedDelivery: receipt.state,
     exported: exported.items.map(item => item.id),
-    receiptsVerified: audit.through
+    receiptsVerified: audit.through,
+    witnessBackReport: witnessed.receipt.statement.kind,
+    witnessObserver: witnessed.witness.witness,
+    witnessObservedAt: witnessed.witness.observedAt,
+    witnessSenderReceipt: witnessReceipt.state,
+    witnessDuplicateState: duplicate.state,
+    witnessExported: identityExport.items.map(item => item.id),
+    witnessAuditIssues: auditAfterWitness.issues.length
   }, null, 2));
 } finally {
   if (receiver && receiver.exitCode === null) {

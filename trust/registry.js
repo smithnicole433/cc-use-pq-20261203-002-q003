@@ -42,10 +42,13 @@ function nameFor(from, stream) {
 }
 
 export function buildTrust(raw) {
-  shape(raw, ['localStation', 'maxAgeSeconds', 'futureSeconds', 'stations', 'routes', 'receiptSeal']);
+  shape(raw, ['localStation', 'maxAgeSeconds', 'futureSeconds', 'stations', 'routes', 'receiptSeal'],
+    ['witnessMaxAgeSeconds', 'witnesses']);
   const localStation = label(raw.localStation, '接收站');
   const freshness = safeNum(raw.maxAgeSeconds, '接收窗口秒数', 1, 604800) * 1000;
   const future = safeNum(raw.futureSeconds, '可容忍时钟偏差秒数', 0, 300) * 1000;
+  const witnessDeadline = raw.witnessMaxAgeSeconds === undefined
+    ? null : safeNum(raw.witnessMaxAgeSeconds, '见证补报期限秒数', 1, 2_592_000) * 1000;
   const stations = new Map();
   const byPin = new Map();
   const knownKeys = new Set();
@@ -66,10 +69,27 @@ export function buildTrust(raw) {
     }
   }
   const routes = new Map();
+  const witnessScopes = new Map();
+  function addWitnessScope(witnessId, from, stream, overrideSeconds) {
+    const witness = label(witnessId, '见证站');
+    const source = label(from, '来源站');
+    const routeName = label(stream, '传输流');
+    demand(stations.has(witness), 'bad_witness', '见证站未在协作站目录登记');
+    const route = routes.get(nameFor(source, routeName));
+    demand(route, 'bad_witness_scope', '见证范围引用了未登记的来源路由');
+    let deadlineMs = witnessDeadline;
+    if (overrideSeconds !== undefined && overrideSeconds !== null) {
+      deadlineMs = safeNum(overrideSeconds, '见证补报期限秒数', 1, 2_592_000) * 1000;
+    }
+    demand(deadlineMs !== null, 'bad_witness', '见证授权需要批准的补报期限');
+    const key = `${witness}|${source}|${routeName}`;
+    demand(!witnessScopes.has(key), 'duplicate_witness', '同一见证范围重复授权');
+    witnessScopes.set(key, { key, witness, from: source, stream: routeName, deadlineMs });
+  }
   demand(Array.isArray(raw.routes) && raw.routes.length > 0 && raw.routes.length <= 500,
     'bad_route_list', '路由表为空或过大');
   for (const line of raw.routes) {
-    shape(line, ['from', 'stream', 'mediaTypes', 'maxAhead']);
+    shape(line, ['from', 'stream', 'mediaTypes', 'maxAhead'], ['witnesses', 'witnessMaxAgeSeconds']);
     const from = label(line.from, '来源站');
     const stream = label(line.stream, '传输流');
     const maxAhead = safeNum(line.maxAhead, '最大暂存跨度', 1, 64);
@@ -80,6 +100,31 @@ export function buildTrust(raw) {
     const key = nameFor(from, stream);
     demand(stations.has(from) && !routes.has(key), 'bad_route', '路由重复或来源站未登记');
     routes.set(key, { key, from, stream, maxAhead, mediaTypes });
+    if (line.witnesses !== undefined) {
+      const granted = distinct(line.witnesses, '路由见证站', item => label(item, '见证站'), 100);
+      for (const witnessId of granted) {
+        addWitnessScope(witnessId, from, stream, line.witnessMaxAgeSeconds);
+      }
+    }
+  }
+  if (raw.witnesses !== undefined) {
+    demand(Array.isArray(raw.witnesses) && raw.witnesses.length <= 200,
+      'bad_witness_list', '见证授权表数量无效');
+    for (const grant of raw.witnesses) {
+      if (grant && Array.isArray(grant.scopes)) {
+        // 形态二：{ witness|id, scopes: [{ from, stream, maxAgeSeconds? }] }
+        const witnessId = grant.witness ?? grant.id;
+        shape(grant, ['scopes'], ['witness', 'id', 'maxAgeSeconds']);
+        for (const scope of grant.scopes) {
+          shape(scope, ['from', 'stream'], ['maxAgeSeconds']);
+          addWitnessScope(witnessId, scope.from, scope.stream, scope.maxAgeSeconds ?? grant.maxAgeSeconds);
+        }
+      } else {
+        // 形态一：{ witness, from, stream, maxAgeSeconds? }
+        shape(grant, ['witness', 'from', 'stream'], ['maxAgeSeconds']);
+        addWitnessScope(grant.witness, grant.from, grant.stream, grant.maxAgeSeconds);
+      }
+    }
   }
   shape(raw.receiptSeal, ['id', 'publicKey']);
   const sealId = label(raw.receiptSeal.id, '凭据印鉴编号');
@@ -98,12 +143,16 @@ export function buildTrust(raw) {
       })).sort((a, b) => a.id.localeCompare(b.id))
     })).sort((a, b) => a.id.localeCompare(b.id)),
     routes: [...routes.values()].sort((a, b) => a.key.localeCompare(b.key)),
+    witnesses: [...witnessScopes.values()]
+      .map(scope => ({ witness: scope.witness, from: scope.from, stream: scope.stream, deadlineMs: scope.deadlineMs }))
+      .sort((a, b) => `${a.witness}|${a.from}|${a.stream}`.localeCompare(`${b.witness}|${b.from}|${b.stream}`)),
     sealId,
     sealHash
   }));
   return {
     localStation,
     fingerprint,
+    clockSkewMs: future,
     seal: { id: sealId, key: sealKey },
     route(from, stream) {
       const found = routes.get(nameFor(from, stream));
@@ -115,18 +164,39 @@ export function buildTrust(raw) {
       demand(station, 'station_not_allowed', '接收站未登记该证书', 403);
       return station.id;
     },
+    station(id) {
+      return stations.get(id) ?? null;
+    },
+    witnessScope(witness, from, stream) {
+      return witnessScopes.get(`${witness}|${from}|${stream}`) ?? null;
+    },
+    witnessScopesFor(witness) {
+      return [...witnessScopes.values()].filter(scope => scope.witness === witness);
+    },
+    // 按原签发声明中的来源站独立核对原始签名与密钥区间，不依赖提交方 TLS 身份。
+    authenticateSource(envelope, observedAtMs = null) {
+      const { claims } = envelope;
+      const station = stations.get(claims.from);
+      demand(station, 'station_not_allowed', '原签发来源站未登记', 403);
+      demand(claims.to === localStation, 'station_binding', '来件目标站与本接收站不符', 403);
+      const route = this.route(claims.from, claims.stream);
+      const candidate = station.keys.get(claims.keyId);
+      demand(candidate && envelope.sentAt >= candidate.notBefore && envelope.sentAt < candidate.notAfter,
+        'key_inactive', '报文密钥在签发时点不适用', 403);
+      if (observedAtMs !== null) {
+        demand(observedAtMs >= candidate.notBefore && observedAtMs < candidate.notAfter,
+          'key_inactive', '原签发件密钥在观察时点不适用', 403);
+      }
+      demand(verify(null, Buffer.from(envelope.signed), candidate.key, envelope.signatureBytes),
+        'signature_unverified', '报文签名未通过验证', 403);
+      return route;
+    },
     authenticate(peer, envelope) {
       const { claims } = envelope;
       const station = stations.get(peer);
       demand(station && peer === claims.from && claims.to === localStation,
         'station_binding', '连接站点与来件的通信范围不符', 403);
-      const route = this.route(peer, claims.stream);
-      const candidate = station.keys.get(claims.keyId);
-      demand(candidate && envelope.sentAt >= candidate.notBefore && envelope.sentAt < candidate.notAfter,
-        'key_inactive', '报文密钥在签发时点不适用', 403);
-      demand(verify(null, Buffer.from(envelope.signed), candidate.key, envelope.signatureBytes),
-        'signature_unverified', '报文签名未通过验证', 403);
-      return route;
+      return this.authenticateSource(envelope);
     },
     requireFresh(envelope, now) {
       const at = instant(now, '接收时间');

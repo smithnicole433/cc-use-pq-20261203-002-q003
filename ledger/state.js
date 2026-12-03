@@ -34,11 +34,12 @@ function unpack(row) {
     pin: row.pin,
     firstSeen: row.first_seen,
     holds: JSON.parse(row.holds_json),
+    witness: row.witness_json ? JSON.parse(row.witness_json) : null,
     releasedAtIndex: row.release_order
   };
 }
 
-const fields = 'route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,holds_json,release_order';
+const fields = 'route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,holds_json,witness_json,release_order';
 
 export function getAt(db, route, sequence) {
   return unpack(db.one(`SELECT ${fields} FROM packets WHERE route=? AND seq=?`, route, sequence));
@@ -53,12 +54,12 @@ export function buffered(db, route, after, limit) {
     ORDER BY seq LIMIT ?`, route, after, limit).map(unpack);
 }
 
-export function appendPacket(db, route, envelope, at, pin, reasons) {
+export function appendPacket(db, route, envelope, at, pin, reasons, witness = null) {
   const { claims } = envelope;
-  db.run(`INSERT INTO packets (route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,body,holds_json)
-    VALUES (?,?,?,?,?,'buffered',?,?,?,?,?,?)`,
+  db.run(`INSERT INTO packets (route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,body,holds_json,witness_json)
+    VALUES (?,?,?,?,?,'buffered',?,?,?,?,?,?,?)`,
   route, claims.id, claims.seq, envelope.digest, claims.prior, JSON.stringify(claims), envelope.signature,
-  pin, at, envelope.bytes, JSON.stringify(reasons));
+  pin, at, envelope.bytes, JSON.stringify(reasons), witness ? JSON.stringify(witness) : null);
   return getAt(db, route, claims.seq);
 }
 
@@ -83,4 +84,23 @@ export function freeze(db, route, evidence) {
 export function pageReleased(db, route, after, limit) {
   return db.all(`SELECT ${fields} FROM packets WHERE route=? AND release_order>?
     AND state='released' ORDER BY release_order LIMIT ?`, route, after, limit).map(unpack);
+}
+
+export function insertWitnessReport(db, row) {
+  db.run(`INSERT OR IGNORE INTO witness_reports
+    (attestation_digest,route,frame_id,seq,frame_digest,payload_digest,witness,witness_key_id,witness_pin,
+     observed_at,submitted_at,outcome,receipt_idx,attestation_json,signature)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  row.attestationDigest, row.route, row.frameId, row.seq, row.frameDigest, row.payloadDigest,
+  row.witness, row.witnessKeyId, row.witnessPin, row.observedAt, row.submittedAt, row.outcome,
+  row.receiptIdx ?? null, row.attestationJson, row.signature);
+  return getWitnessReport(db, row.attestationDigest);
+}
+
+export function getWitnessReport(db, attestationDigest) {
+  return db.one('SELECT * FROM witness_reports WHERE attestation_digest=?', attestationDigest);
+}
+
+export function listWitnessReports(db, route, limit = 100) {
+  return db.all('SELECT * FROM witness_reports WHERE route=? ORDER BY idx ASC LIMIT ?', route, limit);
 }

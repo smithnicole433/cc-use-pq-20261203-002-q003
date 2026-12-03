@@ -68,6 +68,12 @@ export function createLink(raw) {
     transmit(body) {
       return call('POST', '/v1/frames', body);
     },
+    witnessReport(body) {
+      return call('POST', '/v1/witness-reports', body);
+    },
+    witness(body) {
+      return this.witnessReport(body);
+    },
     receipt(stream, id) {
       return call('GET', `/v1/receipts/${label(stream, '传输流')}/${label(id, '材料编号')}`);
     }

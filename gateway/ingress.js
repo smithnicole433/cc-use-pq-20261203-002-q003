@@ -7,6 +7,10 @@ function authenticatedFact(item) {
   return { digest: item.digest, claim: item.claims, signature: item.signature, pin: item.pin };
 }
 
+function witnessDetail(item) {
+  return item.witness ? { witness: item.witness } : {};
+}
+
 function freezeAt(db, seal, item, kind, at, facts) {
   const evidence = { kind, at, facts };
   freeze(db, item.route, evidence);
@@ -14,7 +18,7 @@ function freezeAt(db, seal, item, kind, at, facts) {
 }
 
 function bufferedDisposition(db, seal, item, at) {
-  return signReceipt(db, seal, item, 'buffered', at, { firstSeen: item.firstSeen });
+  return signReceipt(db, seal, item, 'buffered', at, { firstSeen: item.firstSeen, ...witnessDetail(item) });
 }
 
 function release(db, seal, current, item, at, detail) {
@@ -40,10 +44,14 @@ export function drain(db, seal, route, at) {
     }
     if (next.holds.length > 0) {
       setDisposition(db, next, 'held');
-      signReceipt(db, seal, next, 'held', at, { reasons: next.holds });
+      signReceipt(db, seal, next, 'held', at, { reasons: next.holds, ...witnessDetail(next) });
       return;
     }
-    release(db, seal, current, next, at, { source: 'policy', verifiedAt: next.firstSeen });
+    release(db, seal, current, next, at, {
+      source: next.witness ? 'witness-report' : 'policy',
+      verifiedAt: next.firstSeen,
+      ...witnessDetail(next)
+    });
     current = stream(db, route);
   }
 }
@@ -54,7 +62,7 @@ function findConflict(db, envelope, route) {
   return [priorId, priorSequence].filter(record => record && record.digest !== envelope.digest);
 }
 
-function response(db, route, id, replayed = false) {
+export function response(db, route, id, replayed = false) {
   const current = stream(db, route);
   const outcome = dispositionFor(db, route, id);
   const last = lastFor(db, route, id);
@@ -67,6 +75,40 @@ function response(db, route, id, replayed = false) {
   };
 }
 
+// 顺序处理核心：调用方必须已完成各自的身份、签名与时间门控，并处于写事务中。
+// 普通路径在同编号同摘要重放之后仍执行在线时窗；受见证补报携带 witness 标记，
+// 其时间有效性由见证期限单独约束，不再套用在线窗口。
+export function admitPacket(db, trust, seal, route, envelope, at, pin, reasons, witness = null) {
+  const key = route.key;
+  const exact = getId(db, key, envelope.claims.id);
+  if (exact?.digest === envelope.digest) {
+    return response(db, key, envelope.claims.id, true);
+  }
+  if (!witness) {
+    trust.requireFresh(envelope, at);
+  }
+  const current = stream(db, key, true);
+  demand(!current.frozen, 'stream_frozen', '该传输流已保全，待安全复核', 409);
+  const conflicting = findConflict(db, envelope, key);
+  if (conflicting.length) {
+    const item = { ...envelope, route: key, id: envelope.claims.id, sequence: envelope.claims.seq, pin };
+    const originals = [...new Map(conflicting.map(record => [record.digest, record])).values()];
+    const alert = freezeAt(db, seal, item, 'signed_conflict', at, {
+      proposed: authenticatedFact(item),
+      originals: originals.map(authenticatedFact)
+    });
+    return { receipt: null, alert, watermark: current.sequence, frozen: true, replayed: false };
+  }
+  demand(envelope.claims.seq > current.sequence && envelope.claims.seq <= current.sequence + route.maxAhead,
+    'window_exceeded', '来件序号超出安全暂存窗口', 409);
+  const item = appendPacket(db, key, envelope, at, pin, reasons, witness);
+  if (item.sequence > current.sequence + 1) {
+    bufferedDisposition(db, seal, item, at);
+  }
+  drain(db, seal, key, at);
+  return response(db, key, item.id);
+}
+
 export function receive(db, trust, seal, pin, body, at) {
   instant(at, '接收时间');
   const peer = trust.fromCertificate(hashText(pin, 'TLS 指纹'));
@@ -74,34 +116,7 @@ export function receive(db, trust, seal, pin, body, at) {
   const route = trust.authenticate(peer, envelope);
   const reasons = holds(envelope, route);
   demand(!reasons.includes('payload_digest'), 'payload_integrity', '材料正文与其签发摘要不一致', 422);
-  const { claims } = envelope;
-  return db.write(() => {
-    const exact = getId(db, route.key, claims.id);
-    if (exact?.digest === envelope.digest) {
-      return response(db, route.key, claims.id, true);
-    }
-    trust.requireFresh(envelope, at);
-    const current = stream(db, route.key, true);
-    demand(!current.frozen, 'stream_frozen', '该传输流已保全，待安全复核', 409);
-    const conflicting = findConflict(db, envelope, route.key);
-    if (conflicting.length) {
-      const item = { ...envelope, route: route.key, id: claims.id, sequence: claims.seq, pin };
-      const originals = [...new Map(conflicting.map(record => [record.digest, record])).values()];
-      const alert = freezeAt(db, seal, item, 'signed_conflict', at, {
-        proposed: authenticatedFact(item),
-        originals: originals.map(authenticatedFact)
-      });
-      return { receipt: null, alert, watermark: current.sequence, frozen: true, replayed: false };
-    }
-    demand(claims.seq > current.sequence && claims.seq <= current.sequence + route.maxAhead,
-      'window_exceeded', '来件序号超出安全暂存窗口', 409);
-    const item = appendPacket(db, route.key, envelope, at, pin, reasons);
-    if (item.sequence > current.sequence + 1) {
-      bufferedDisposition(db, seal, item, at);
-    }
-    drain(db, seal, route.key, at);
-    return response(db, route.key, item.id);
-  });
+  return db.write(() => admitPacket(db, trust, seal, route, envelope, at, pin, reasons));
 }
 
 export function readReceipt(db, trust, pin, streamId, itemId) {

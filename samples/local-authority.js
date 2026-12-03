@@ -82,11 +82,19 @@ export function registry(certs, factory, mediation, seal) {
     localStation: 'receiving',
     maxAgeSeconds: 1800,
     futureSeconds: 20,
+    // 批准的离线补报期限：观察到提交最长 6 小时，明显宽于在线窗口 30 分钟，
+    // 但只有持独立见证的来件才能走这条路径。
+    witnessMaxAgeSeconds: 21600,
     stations: [station('factory', certs.factory, factory), station('mediation', certs.mediation, mediation)],
     routes: [
       { from: 'factory', stream: 'design', maxAhead: 5, mediaTypes: ['text/plain', 'application/pdf'] },
       { from: 'factory', stream: 'identity', maxAhead: 3, mediaTypes: ['text/plain'] },
       { from: 'mediation', stream: 'design', maxAhead: 5, mediaTypes: ['text/plain'] }
+    ],
+    // 协作站 mediation 预先登记为 factory 两个流的独立见证方，范围限定到来源与流。
+    witnesses: [
+      { witness: 'mediation', from: 'factory', stream: 'design', maxAgeSeconds: 21600 },
+      { witness: 'mediation', from: 'factory', stream: 'identity', maxAgeSeconds: 21600 }
     ],
     receiptSeal: { id: 'receipt-seal', publicKey: seal.publicPem }
   };
